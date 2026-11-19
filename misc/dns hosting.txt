@@ -1,0 +1,40 @@
+Archtechture for DNS Hosting
+
+- split into four processes
+    - flask rest/api - runs in multuple threads (default 3)
+        - accepts posted domains, JSON signed
+        - DNSSEC validates them
+        - caches validted TLD DNSKEYs (optional)
+        - saves validated zones to a "spool file"
+            - the spool directory has a "tmp" sub-directory
+            - an empty file, with a unique file name is created in the spool directory using mktemp()
+            - the data file is saved into the tmp directory, mktemp() file name
+            - rename() is used to replace the empty spool file with the tmp data file
+        - can run with as many threads as necessary, configured with an env-var
+
+    - zone master controller - one process
+        - owns & maintains the catalog of zones & the catalog list file
+        - catalog contains zone names & SOA Serial
+        - scans the spool directecory for the oldest file with data
+            - always ignores empty files, direcories & hidden files
+        - import the file it found & saves it for the DNS service
+        - updates the catalog where necessary
+        - either polls the directory mtime, or uses a inotify
+        - is responsible for aging out zones that have expired for >90 days
+
+    - DNS UDP service - one process
+        - reads the catalog to get a list of valided zones, reloads if it changes (mtime poll)
+        - sends out NOTIFY for catalog & zones, as necessary (new & updated zones / catalog)
+        - answers SOA-polling on catalog & zones
+            - catalog SOA Serial is mtime from the catalog file
+
+    - DNS TCP service - multi process
+        - starts listening on TCP/53
+        - reads the catalog to get a list of valided zones, reloads if it changes (mtime poll)
+        - forks multiple child processes (configurable, default 5)
+            - child processes select() on TCP/53 fiel descriptor, then accept() connections
+                - if the accept() fails, that's ok, it was grabbed by a sibiling
+            - provides an AXFR on valid zones
+            - checks for updates to the catalog file to refresh the list of valid zones
+        - if a child dies, fork a replacement
+        - can prob convert the JSON to binary AXFR on the fly as we're using `nsd`
