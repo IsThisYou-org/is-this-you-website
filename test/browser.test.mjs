@@ -63,17 +63,39 @@ function sleep(ms) {
     return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-async function connectCdp(port) {
+async function connectCdp(port, profile, logPath) {
     let version;
-    for (let i = 0; i < 50; i++) {
+    let lastError = '';
+    for (let i = 0; i < 150; i++) {
+        let activePort = port;
         try {
-            version = await (await fetch('http://127.0.0.1:' + port + '/json/version')).json();
-            break;
+            const active = fs.readFileSync(path.join(profile, 'DevToolsActivePort'), 'utf8');
+            const parsed = Number(active.split('\n')[0]);
+            if (parsed) activePort = parsed;
         } catch {
-            await sleep(100);
+            // Chrome writes this file once the debugging port is open.
         }
+        for (const host of ['127.0.0.1', 'localhost']) {
+            try {
+                version = await (await fetch('http://' + host + ':' + activePort + '/json/version')).json();
+                version = { ...version, webSocketDebuggerUrl: version.webSocketDebuggerUrl.replace(/^ws:\/\/(\[::1\]|localhost)/, 'ws://127.0.0.1') };
+                break;
+            } catch (err) {
+                lastError = err.message;
+            }
+        }
+        if (version) break;
+        await sleep(100);
     }
-    if (!version) throw new Error('Chrome did not open a debugging port');
+    if (!version) {
+        let log = '';
+        try {
+            log = fs.readFileSync(logPath, 'utf8').slice(-4000);
+        } catch {
+            log = '';
+        }
+        throw new Error('Chrome did not open a debugging port: ' + lastError + '\n' + log);
+    }
     const socket = new WebSocket(version.webSocketDebuggerUrl);
     await new Promise((resolve, reject) => {
         socket.addEventListener('open', resolve);
@@ -183,18 +205,25 @@ test('browser signer defaults to ES256, signs ES384, and the live validator acce
     const debugPort = await freePort();
     const origin = 'http://127.0.0.1:' + site.address().port;
     const profile = fs.mkdtempSync('/tmp/dnssec-chrome-');
+    const logPath = profile + '.log';
+    const logFd = fs.openSync(logPath, 'a');
     const chrome = spawn(bin, [
         '--headless=new',
         '--disable-gpu',
         '--no-sandbox',
+        '--disable-setuid-sandbox',
         '--disable-dev-shm-usage',
+        '--no-first-run',
+        '--no-default-browser-check',
+        '--remote-debugging-address=127.0.0.1',
+        '--remote-allow-origins=*',
         '--remote-debugging-port=' + debugPort,
         '--user-data-dir=' + profile,
         'about:blank',
-    ], { stdio: 'ignore' });
+    ], { stdio: ['ignore', logFd, logFd] });
 
     try {
-        const { socket, send } = await connectCdp(debugPort);
+        const { socket, send } = await connectCdp(debugPort, profile, logPath);
         const signer = await openPage(send, origin + '/zy8nBizE.html');
         await waitFor(send, signer, `typeof generateKeys === 'function'`);
         assert.equal(await evalPage(send, signer, `document.getElementById('algorithm').value`), '13');
@@ -257,7 +286,9 @@ test('browser signer defaults to ES256, signs ES384, and the live validator acce
         socket.close();
     } finally {
         chrome.kill('SIGKILL');
+        fs.closeSync(logFd);
         await new Promise((resolve) => site.close(resolve));
         fs.rmSync(profile, { recursive: true, force: true });
+        fs.rmSync(logPath, { force: true });
     }
 });
