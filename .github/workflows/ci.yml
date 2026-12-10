@@ -28,4 +28,6 @@ jobs:
           fi
 
       - name: sign and verify ES256 and ES384
+        env:
+          DBUS_SESSION_BUS_ADDRESS: ''
         run: node --test test/*.test.mjs

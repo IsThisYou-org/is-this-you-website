@@ -94,7 +94,9 @@ async function connectCdp(port, profile, logPath) {
         } catch {
             log = '';
         }
-        throw new Error('Chrome did not open a debugging port: ' + lastError + '\n' + log);
+        const error = new Error('Chrome did not open a debugging port: ' + lastError + '\n' + log);
+        error.chromeLog = log;
+        throw error;
     }
     const socket = new WebSocket(version.webSocketDebuggerUrl);
     await new Promise((resolve, reject) => {
@@ -207,6 +209,9 @@ test('browser signer defaults to ES256, signs ES384, and the live validator acce
     const profile = fs.mkdtempSync('/tmp/dnssec-chrome-');
     const logPath = profile + '.log';
     const logFd = fs.openSync(logPath, 'a');
+    const chromeEnv = { ...process.env };
+    delete chromeEnv.DBUS_SESSION_BUS_ADDRESS;
+    delete chromeEnv.DBUS_SYSTEM_BUS_ADDRESS;
     const chrome = spawn(bin, [
         '--headless=new',
         '--disable-gpu',
@@ -215,12 +220,14 @@ test('browser signer defaults to ES256, signs ES384, and the live validator acce
         '--disable-dev-shm-usage',
         '--no-first-run',
         '--no-default-browser-check',
+        '--password-store=basic',
+        '--disable-features=MediaRouter',
         '--remote-debugging-address=127.0.0.1',
         '--remote-allow-origins=*',
         '--remote-debugging-port=' + debugPort,
         '--user-data-dir=' + profile,
         'about:blank',
-    ], { stdio: ['ignore', logFd, logFd] });
+    ], { stdio: ['ignore', logFd, logFd], env: chromeEnv });
 
     try {
         const { socket, send } = await connectCdp(debugPort, profile, logPath);
