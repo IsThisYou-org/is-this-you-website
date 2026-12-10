@@ -285,10 +285,16 @@ test('browser signer defaults to ES256, signs ES384, and the live validator acce
         assert.doesNotMatch(text, /unsupported/);
         socket.close();
     } finally {
+        const exited = new Promise((resolve) => chrome.once('exit', resolve));
         chrome.kill('SIGKILL');
+        await Promise.race([exited, sleep(1000)]);
         fs.closeSync(logFd);
         await new Promise((resolve) => site.close(resolve));
-        fs.rmSync(profile, { recursive: true, force: true });
-        fs.rmSync(logPath, { force: true });
+        try {
+            fs.rmSync(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+            fs.rmSync(logPath, { force: true });
+        } catch {
+            // Chrome can still be releasing the profile after it is killed.
+        }
     }
 });
