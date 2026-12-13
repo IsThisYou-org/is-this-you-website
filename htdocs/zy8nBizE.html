@@ -65,7 +65,7 @@
         }
         .ds-record h3 { margin-top: 0; color: #ffaa00; }
         label { display: block; margin: 10px 0 5px; }
-        input[type="text"], input[type="number"] {
+        input[type="text"], input[type="number"], select {
             padding: 8px;
             font-size: 14px;
             background: #2a2a4e;
@@ -74,6 +74,7 @@
             border-radius: 4px;
             width: 200px;
         }
+        select { width: auto; }
         .info { color: #888; font-size: 12px; }
     </style>
 </head>
@@ -92,6 +93,14 @@
     <div>
         <label for="validity">Signature Validity (days):</label>
         <input type="number" id="validity" value="30">
+    </div>
+    <div>
+        <label for="algorithm">Key algorithm:</label>
+        <select id="algorithm">
+            <option value="13" selected>13 ECDSAP256SHA256 (ES256)</option>
+            <option value="14">14 ECDSAP384SHA384 (ES384)</option>
+        </select>
+        <span class="info">New keys use this algorithm. The default is ES256 (algorithm 13). Signatures are raw r||s, 64 bytes for ES256 and 96 bytes for ES384.</span>
     </div>
 
     <button onclick="generateKeys()">1. Generate Keys</button>
@@ -168,7 +177,22 @@
         </div>
     </div>
 
-    <script>
+    <script type="module">
+import {
+    algorithmById,
+    algorithmText,
+    buildRrsigHeader,
+    b64ToBytes,
+    bytesToB64,
+    calculateKeyTag,
+    dnskeyRdata,
+    dsDigest,
+    generateDnssecKey,
+    nameToWire,
+    rrWire,
+    signCoveredData,
+} from './dnssec.js';
+
 // Record type numbers
 const TYPES = {
     A: 1, NS: 2, SOA: 6, MX: 15, TXT: 16, AAAA: 28,
@@ -178,42 +202,6 @@ const TYPE_NAMES = Object.fromEntries(Object.entries(TYPES).map(([k,v]) => [v, k
 
 let ksk = null;
 let zsk = null;
-
-// === Utility Functions ===
-
-function bytesToB64(bytes) {
-    return btoa(String.fromCharCode(...bytes));
-}
-
-function b64ToBytes(b64) {
-    const binary = atob(b64);
-    const bytes = new Uint8Array(binary.length);
-    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
-    return bytes;
-}
-
-// Convert DNS name to wire format (lowercase for canonical)
-function nameToWire(name) {
-    if (!name.endsWith('.')) name += '.';
-    const labels = name.toLowerCase().split('.').filter(l => l.length > 0);
-    const parts = [];
-    for (const label of labels) {
-        parts.push(label.length);
-        for (let i = 0; i < label.length; i++) parts.push(label.charCodeAt(i));
-    }
-    parts.push(0);
-    return new Uint8Array(parts);
-}
-
-// Calculate DNSKEY key tag (RFC 4034)
-function calculateKeyTag(dnskeyRdata) {
-    let ac = 0;
-    for (let i = 0; i < dnskeyRdata.length; i++) {
-        ac += (i & 1) ? dnskeyRdata[i] : dnskeyRdata[i] << 8;
-    }
-    ac += (ac >> 16) & 0xFFFF;
-    return ac & 0xFFFF;
-}
 
 // Convert IP address to wire format
 function ipToWire(ip) {
@@ -325,92 +313,73 @@ function rdataToWire(type, data) {
         case TYPES.DNSKEY:
         case TYPES.RRSIG:
         case TYPES.NSEC:
-            // Already in wire format as Uint8Array
-            return data;
+            if (data instanceof Uint8Array) return data;
+            throw new Error('Unsupported record type: ' + type);
         default:
             throw new Error('Unsupported record type: ' + type);
     }
+}
+
+function recordWireBytes(rr) {
+    if (typeof rr.rdata === 'string') return b64ToBytes(rr.rdata);
+    return rdataToWire(rr.type, rr.data);
 }
 
 // === Key Generation ===
 
 async function generateKeys() {
     const zoneName = document.getElementById('zoneName').value;
+    let alg;
+    try {
+        alg = algorithmById(document.getElementById('algorithm').value);
+    } catch (e) {
+        alert(e.message);
+        return;
+    }
 
-    // Generate KSK (flags 257)
-    const kskPair = await crypto.subtle.generateKey(
-        { name: 'ECDSA', namedCurve: 'P-256' },
-        true,
-        ['sign', 'verify']
-    );
+    const kskPair = await generateDnssecKey(alg.id);
+    const zskPair = await generateDnssecKey(alg.id);
 
-    // Generate ZSK (flags 256)
-    const zskPair = await crypto.subtle.generateKey(
-        { name: 'ECDSA', namedCurve: 'P-256' },
-        true,
-        ['sign', 'verify']
-    );
-
-    // Export public keys
-    const kskPub = new Uint8Array(await crypto.subtle.exportKey('raw', kskPair.publicKey));
-    const zskPub = new Uint8Array(await crypto.subtle.exportKey('raw', zskPair.publicKey));
-
-    // Remove 0x04 prefix (uncompressed point indicator)
-    const kskPubKey = kskPub.slice(1);
-    const zskPubKey = zskPub.slice(1);
-
-    // Build DNSKEY rdata
-    // Flags (2) + Protocol (1) + Algorithm (1) + Public Key
-    const kskRdata = new Uint8Array(4 + kskPubKey.length);
-    kskRdata[0] = 0x01; kskRdata[1] = 0x01; // flags 257 (KSK)
-    kskRdata[2] = 3; // protocol (always 3)
-    kskRdata[3] = 13; // algorithm (ECDSAP256SHA256)
-    kskRdata.set(kskPubKey, 4);
-
-    const zskRdata = new Uint8Array(4 + zskPubKey.length);
-    zskRdata[0] = 0x01; zskRdata[1] = 0x00; // flags 256 (ZSK)
-    zskRdata[2] = 3;
-    zskRdata[3] = 13;
-    zskRdata.set(zskPubKey, 4);
-
+    const kskRdata = dnskeyRdata(257, kskPair.publicKeyBytes, alg.id);
+    const zskRdata = dnskeyRdata(256, zskPair.publicKeyBytes, alg.id);
     const kskKeyTag = calculateKeyTag(kskRdata);
     const zskKeyTag = calculateKeyTag(zskRdata);
 
     ksk = {
         privateKey: kskPair.privateKey,
         publicKey: kskPair.publicKey,
+        publicKeyBytes: kskPair.publicKeyBytes,
         rdata: kskRdata,
         keyTag: kskKeyTag,
-        flags: 257
+        flags: 257,
+        algorithm: alg.id
     };
 
     zsk = {
         privateKey: zskPair.privateKey,
         publicKey: zskPair.publicKey,
+        publicKeyBytes: zskPair.publicKeyBytes,
         rdata: zskRdata,
         keyTag: zskKeyTag,
-        flags: 256
+        flags: 256,
+        algorithm: alg.id
     };
 
-    // Generate DS record (SHA-256 digest of KSK)
-    const dsInput = new Uint8Array(nameToWire(zoneName).length + kskRdata.length);
-    dsInput.set(nameToWire(zoneName), 0);
-    dsInput.set(kskRdata, nameToWire(zoneName).length);
-    const dsDigest = new Uint8Array(await crypto.subtle.digest('SHA-256', dsInput));
+    const ownerWire = nameToWire(zoneName);
+    const digest = await dsDigest(ownerWire, kskRdata, alg.id);
+    const digestHex = Array.from(digest).map(b => b.toString(16).padStart(2, '0')).join('').toUpperCase();
+    const dsRecord = `${zoneName} IN DS ${kskKeyTag} ${alg.id} ${alg.dsDigestType} ${digestHex}`;
 
-    const dsRecord = `${zoneName} IN DS ${kskKeyTag} 13 2 ${Array.from(dsDigest).map(b => b.toString(16).padStart(2, '0')).join('').toUpperCase()}`;
-
-    // Display keys
     document.getElementById('keys').innerHTML = `
         <div class="key-section">
             <h3>Zone Signing Key (ZSK) - Key Tag: ${zskKeyTag}</h3>
-            <div class="key-display">Flags: 256 | Algorithm: 13 (ECDSAP256SHA256)</div>
-            <div class="key-display">Public Key: ${bytesToB64(zskPubKey)}</div>
+            <div class="key-display">Flags: 256 | Algorithm: ${algorithmText(alg.id)}</div>
+            <div class="key-display">Public Key: ${bytesToB64(zskPair.publicKeyBytes)}</div>
         </div>
         <div class="key-section">
             <h3>Key Signing Key (KSK) - Key Tag: ${kskKeyTag}</h3>
-            <div class="key-display">Flags: 257 | Algorithm: 13 (ECDSAP256SHA256)</div>
-            <div class="key-display">Public Key: ${bytesToB64(kskPubKey)}</div>
+            <div class="key-display">Flags: 257 | Algorithm: ${algorithmText(alg.id)}</div>
+            <div class="key-display">Public Key: ${bytesToB64(kskPair.publicKeyBytes)}</div>
         </div>
         <div class="ds-record">
             <h3>DS Record (for parent zone)</h3>
@@ -427,74 +396,33 @@ async function signRRset(records, signerName, key, ttl, inception, expiration) {
     const ownerName = records[0].name;
     const rrtype = records[0].type;
     const labels = ownerName.replace(/\.$/, '').split('.').length;
-
-    // Build RRSIG RDATA (without signature)
-    // Type Covered (2) + Algorithm (1) + Labels (1) + Original TTL (4) +
-    // Sig Expiration (4) + Sig Inception (4) + Key Tag (2) + Signer's Name
-    const signerWire = nameToWire(signerName);
-    const rrsigHeader = new Uint8Array(18 + signerWire.length);
-    const view = new DataView(rrsigHeader.buffer);
-
-    view.setUint16(0, rrtype);
-    rrsigHeader[2] = 13; // algorithm
-    rrsigHeader[3] = labels;
-    view.setUint32(4, ttl);
-    view.setUint32(8, expiration);
-    view.setUint32(12, inception);
-    view.setUint16(16, key.keyTag);
-    rrsigHeader.set(signerWire, 18);
+    const rrsigHeader = buildRrsigHeader({
+        rrtype,
+        algorithm: key.algorithm,
+        labels,
+        ttl,
+        inception,
+        expiration,
+        keyTag: key.keyTag,
+        signerName,
+    });
 
     // Sort records by rdata (canonical order)
     const sortedRecords = [...records].sort((a, b) => {
-        const aRdata = rdataToWire(a.type, a.data);
-        const bRdata = rdataToWire(b.type, b.data);
+        const aRdata = recordWireBytes(a);
+        const bRdata = recordWireBytes(b);
         for (let i = 0; i < Math.min(aRdata.length, bRdata.length); i++) {
             if (aRdata[i] !== bRdata[i]) return aRdata[i] - bRdata[i];
         }
         return aRdata.length - bRdata.length;
     });
 
-    // Build RRset in wire format
-    const ownerWire = nameToWire(ownerName);
     const rrWires = [];
-
     for (const rr of sortedRecords) {
-        const rdata = rdataToWire(rr.type, rr.data);
-        const rrWire = new Uint8Array(ownerWire.length + 10 + rdata.length);
-        const rrView = new DataView(rrWire.buffer);
-
-        let offset = 0;
-        rrWire.set(ownerWire, offset); offset += ownerWire.length;
-        rrView.setUint16(offset, rrtype); offset += 2;
-        rrView.setUint16(offset, 1); offset += 2; // class IN
-        rrView.setUint32(offset, ttl); offset += 4;
-        rrView.setUint16(offset, rdata.length); offset += 2;
-        rrWire.set(rdata, offset);
-
-        rrWires.push(rrWire);
+        rrWires.push(rrWire(ownerName, rrtype, ttl, recordWireBytes(rr)));
     }
 
-    // Concatenate for signing
-    const totalLen = rrsigHeader.length + rrWires.reduce((s, w) => s + w.length, 0);
-    const signedData = new Uint8Array(totalLen);
-    let offset = 0;
-    signedData.set(rrsigHeader, offset); offset += rrsigHeader.length;
-    for (const rrWire of rrWires) {
-        signedData.set(rrWire, offset);
-        offset += rrWire.length;
-    }
-
-    // Sign with ECDSA
-    const signature = new Uint8Array(await crypto.subtle.sign(
-        { name: 'ECDSA', hash: 'SHA-256' },
-        key.privateKey,
-        signedData
-    ));
-
-    // Build complete RRSIG rdata
-    const rrsigRdata = new Uint8Array(rrsigHeader.length + signature.length);
-    rrsigRdata.set(rrsigHeader, 0);
-    rrsigRdata.set(signature, rrsigHeader.length);
+    const { signature, rrsigRdata } = await signCoveredData(rrsigHeader, rrWires, key.privateKey, key.algorithm);
 
     // Format expiration/inception as YYYYMMDDHHMMSS
     const formatTime = (ts) => {
@@ -512,7 +440,7 @@ async function signRRset(records, signerName, key, ttl, inception, expiration) {
         name: ownerName,
         type: TYPES.RRSIG,
         typename: 'RRSIG',
-        data: `${TYPE_NAMES[rrtype] || rrtype} 13 ${labels} ${ttl} ${formatTime(expiration)} ${formatTime(inception)} ${key.keyTag} ${signerName} ${bytesToB64(signature)}`,
+        data: `${TYPE_NAMES[rrtype] || rrtype} ${key.algorithm} ${labels} ${ttl} ${formatTime(expiration)} ${formatTime(inception)} ${key.keyTag} ${signerName} ${bytesToB64(signature)}`,
         rdata: bytesToB64(rrsigRdata)
     };
 }
@@ -577,6 +505,11 @@ async function signZone() {
         alert('Please generate keys first!');
         return;
     }
+    const selected = Number(document.getElementById('algorithm').value);
+    if (selected !== ksk.algorithm || selected !== zsk.algorithm) {
+        alert('Generate keys again for the selected algorithm.');
+        return;
+    }
 
     const zoneName = document.getElementById('zoneName').value;
     const ttl = parseInt(document.getElementById('ttl').value);
@@ -601,7 +534,7 @@ async function signZone() {
             name: zoneName,
             type: TYPES.DNSKEY,
             typename: 'DNSKEY',
-            data: `256 3 13 ${bytesToB64(zsk.rdata.slice(4))}`,
+            data: `256 3 ${zsk.algorithm} ${bytesToB64(zsk.rdata.slice(4))}`,
             rdata: bytesToB64(zsk.rdata)
         },
         {
@@ -609,7 +542,7 @@ async function signZone() {
             name: zoneName,
             type: TYPES.DNSKEY,
             typename: 'DNSKEY',
-            data: `257 3 13 ${bytesToB64(ksk.rdata.slice(4))}`,
+            data: `257 3 ${ksk.algorithm} ${bytesToB64(ksk.rdata.slice(4))}`,
             rdata: bytesToB64(ksk.rdata)
         }
     ];
@@ -690,6 +623,9 @@ async function signZone() {
 
     document.getElementById('output').value = JSON.stringify(output, null, 2);
 }
+
+window.generateKeys = generateKeys;
+window.signZone = signZone;
 
     </script>
 </body>

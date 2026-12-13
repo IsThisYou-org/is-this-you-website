@@ -91,10 +91,12 @@
         .key-ksk { background: #5a2727; }
         .key-record { background: #27415a; }
         pre { margin: 0; white-space: pre-wrap; }
+        .intro { color: #aaa; }
     </style>
 </head>
 <body>
     <h1>DNSSEC Browser Validator</h1>
+    <p class="intro">Checks RRSIG signatures for DNSSEC algorithm 13 (ECDSAP256SHA256 / ES256, P-256, SHA-256) and algorithm 14 (ECDSAP384SHA384 / ES384, P-384, SHA-384). Any other algorithm is rejected. Signatures are raw r||s.</p>
 
     <div class="input-group">
         <input type="text" id="domain" placeholder="Enter domain (e.g., webmail)" value="webmail">
@@ -103,200 +105,30 @@
 
     <div id="results"></div>
 
-    <script>
+    <script type="module">
+import {
+    algorithmText,
+    bytesToHex,
+    parseDNSKEY,
+    parseRRSIG,
+    verifyRrset,
+} from './dnssec.js';
+
 const API_BASE = 'https://api.web3dns.net/';
 
-// Decode base64 to Uint8Array
-function b64ToBytes(b64) {
-    const binary = atob(b64);
-    const bytes = new Uint8Array(binary.length);
-    for (let i = 0; i < binary.length; i++) {
-        bytes[i] = binary.charCodeAt(i);
+function showResult(id, result) {
+    const el = document.getElementById(id);
+    if (!el) return;
+    const ok = result.valid === true;
+    el.className = 'record ' + (ok ? 'valid' : 'invalid');
+    const status = el.querySelector('.status');
+    status.className = 'status ' + (ok ? 'valid' : 'invalid');
+    status.textContent = ok ? '✓ VALID' : '✗ INVALID';
+    if (!ok && result.detail) {
+        const line = document.createElement('div');
+        line.textContent = result.detail;
+        el.querySelector('.details').appendChild(line);
     }
-    return bytes;
-}
-
-function bytesToHex(bytes) {
-    return Array.from(bytes).map(b => b.toString(16).padStart(2, '0')).join('');
-}
-
-// Parse RRSIG rdata
-function parseRRSIG(rdata) {
-    const bytes = b64ToBytes(rdata);
-    const view = new DataView(bytes.buffer);
-
-    const typeCovered = view.getUint16(0);
-    const algorithm = bytes[2];
-    const labels = bytes[3];
-    const originalTTL = view.getUint32(4);
-    const sigExpiration = view.getUint32(8);
-    const sigInception = view.getUint32(12);
-    const keyTag = view.getUint16(16);
-
-    // Parse signer's name (wire format starting at offset 18)
-    let offset = 18;
-    let signerName = '';
-    while (bytes[offset] !== 0) {
-        const labelLen = bytes[offset];
-        offset++;
-        for (let i = 0; i < labelLen; i++) {
-            signerName += String.fromCharCode(bytes[offset + i]);
-        }
-        offset += labelLen;
-        signerName += '.';
-    }
-    offset++; // skip null terminator
-
-    // Signature is the rest
-    const signature = bytes.slice(offset);
-
-    // RRSIG RDATA without signature (for verification)
-    const rrsigRdataNoSig = bytes.slice(0, offset);
-
-    return {
-        typeCovered,
-        algorithm,
-        labels,
-        originalTTL,
-        sigExpiration,
-        sigInception,
-        keyTag,
-        signerName,
-        signature,
-        rrsigRdataNoSig,
-        raw: bytes
-    };
-}
-
-// Parse DNSKEY rdata
-function parseDNSKEY(rdata) {
-    const bytes = b64ToBytes(rdata);
-    const view = new DataView(bytes.buffer);
-
-    const flags = view.getUint16(0);
-    const protocol = bytes[2];
-    const algorithm = bytes[3];
-    const publicKey = bytes.slice(4);
-
-    // Calculate key tag (RFC 4034)
-    let ac = 0;
-    for (let i = 0; i < bytes.length; i++) {
-        ac += (i & 1) ? bytes[i] : bytes[i] << 8;
-    }
-    ac += (ac >> 16) & 0xFFFF;
-    const keyTag = ac & 0xFFFF;
-
-    return {
-        flags,
-        protocol,
-        algorithm,
-        publicKey,
-        keyTag,
-        isKSK: (flags & 1) === 1,
-        isZSK: (flags & 1) === 0,
-        raw: bytes
-    };
-}
-
-// Convert DNS name to wire format
-function nameToWire(name) {
-    // Ensure trailing dot
-    if (!name.endsWith('.')) name += '.';
-
-    const labels = name.split('.').filter(l => l.length > 0);
-    const parts = [];
-
-    for (const label of labels) {
-        parts.push(label.length);
-        for (let i = 0; i < label.length; i++) {
-            parts.push(label.toLowerCase().charCodeAt(i));
-        }
-    }
-    parts.push(0); // null terminator
-
-    return new Uint8Array(parts);
-}
-
-// Build the data to be signed for RRSIG verification
-function buildSignedData(rrsig, rrset, ownerName, rrtype) {
-    // Signed data = RRSIG_RDATA (without sig) + RRset in canonical order
-
-    const ownerWire = nameToWire(ownerName);
-
-    // Sort RRset by rdata (canonical order)
-    const sortedRRset = [...rrset].sort((a, b) => {
-        const aBytes = b64ToBytes(a.rdata);
-        const bBytes = b64ToBytes(b.rdata);
-        for (let i = 0; i < Math.min(aBytes.length, bBytes.length); i++) {
-            if (aBytes[i] !== bBytes[i]) return aBytes[i] - bBytes[i];
-        }
-        return aBytes.length - bBytes.length;
-    });
-
-    // Build RR records in wire format
-    const rrWires = [];
-    for (const rr of sortedRRset) {
-        const rdataBytes = b64ToBytes(rr.rdata);
-
-        // owner name (wire) + type (2) + class (2) + TTL (4) + rdlength (2) + rdata
-        const rrWire = new Uint8Array(ownerWire.length + 2 + 2 + 4 + 2 + rdataBytes.length);
-        const view = new DataView(rrWire.buffer);
-
-        let offset = 0;
-        rrWire.set(ownerWire, offset); offset += ownerWire.length;
-        view.setUint16(offset, rrtype); offset += 2;
-        view.setUint16(offset, 1); offset += 2; // class IN
-        view.setUint32(offset, rrsig.originalTTL); offset += 4;
-        view.setUint16(offset, rdataBytes.length); offset += 2;
-        rrWire.set(rdataBytes, offset);
-
-        rrWires.push(rrWire);
-    }
-
-    // Concatenate: RRSIG_RDATA (no sig) + all RR wires
-    const totalLen = rrsig.rrsigRdataNoSig.length + rrWires.reduce((s, w) => s + w.length, 0);
-    const signedData = new Uint8Array(totalLen);
-
-    let offset = 0;
-    signedData.set(rrsig.rrsigRdataNoSig, offset); offset += rrsig.rrsigRdataNoSig.length;
-    for (const rrWire of rrWires) {
-        signedData.set(rrWire, offset);
-        offset += rrWire.length;
-    }
-
-    return signedData;
-}
-
-// Import ECDSA P-256 public key for WebCrypto
-async function importECDSAKey(publicKeyBytes) {
-    // Algorithm 13 = ECDSA P-256
-    // Public key is 64 bytes: X (32) + Y (32)
-    // WebCrypto expects uncompressed format: 0x04 + X + Y
-
-    const uncompressed = new Uint8Array(65);
-    uncompressed[0] = 0x04;
-    uncompressed.set(publicKeyBytes, 1);
-
-    return await crypto.subtle.importKey(
-        'raw',
-        uncompressed,
-        { name: 'ECDSA', namedCurve: 'P-256' },
-        true,
-        ['verify']
-    );
-}
-
-// Verify ECDSA signature
-async function verifySignature(publicKey, signature, data) {
-    // DNSSEC ECDSA signature is r || s (each 32 bytes for P-256)
-    // WebCrypto expects the same format for P1363
-
-    return await crypto.subtle.verify(
-        { name: 'ECDSA', hash: 'SHA-256' },
-        publicKey,
-        signature,
-        data
-    );
 }
 
 async function validate() {
@@ -305,17 +137,14 @@ async function validate() {
     results.innerHTML = '<p>Loading...</p>';
 
     try {
-        // Fetch A records with DNSSEC
         const aResp = await fetch(`${API_BASE}?name=${encodeURIComponent(domain)}&dnssec=1`);
         const aData = await aResp.json();
 
-        // Fetch DNSKEY records
         const keyResp = await fetch(`${API_BASE}?name=${encodeURIComponent(domain)}&dnssec=1&type=dnskey`);
         const keyData = await keyResp.json();
 
         let html = '';
 
-        // Parse DNSKEYs
         const dnskeys = keyData.Answer.filter(r => r.type === 48).map(r => ({
             ...r,
             parsed: parseDNSKEY(r.rdata)
@@ -324,7 +153,6 @@ async function validate() {
         const zsk = dnskeys.find(k => k.parsed.isZSK);
         const ksk = dnskeys.find(k => k.parsed.isKSK);
 
-        // Chain visualization
         html += `
         <div class="record-section">
             <h3>Trust Chain</h3>
@@ -339,9 +167,9 @@ async function validate() {
             </div>
         </div>`;
 
-        // === Validate A records ===
         const aRecords = aData.Answer.filter(r => r.type === 1);
         const aRRSIG = aData.Answer.find(r => r.type === 46);
+        const jobs = [];
 
         html += `<div class="record-section"><h3>A Records</h3>`;
 
@@ -354,35 +182,35 @@ async function validate() {
             html += `<div class="record pending" id="a-rrsig">
                 <strong>RRSIG</strong> <span class="status pending">Validating...</span>
                 <div class="details">
-                    Algorithm: ${rrsig.algorithm} (ECDSA P-256) |
+                    Algorithm: ${algorithmText(rrsig.algorithm)} |
                     Key Tag: ${rrsig.keyTag} |
                     Signer: ${rrsig.signerName}
                 </div>
             </div>`;
 
-            // Find the signing key
             const signingKey = dnskeys.find(k => k.parsed.keyTag === rrsig.keyTag);
-
-            if (signingKey) {
+            jobs.push(async () => {
+                if (!signingKey) {
+                    showResult('a-rrsig', { valid: false, detail: 'No DNSKEY matches this RRSIG key tag' });
+                    return;
+                }
                 try {
-                    const pubKey = await importECDSAKey(signingKey.parsed.publicKey);
-                    const signedData = buildSignedData(rrsig, aRecords, domain, 1);
-                    const valid = await verifySignature(pubKey, rrsig.signature, signedData);
-
-                    setTimeout(() => {
-                        const el = document.getElementById('a-rrsig');
-                        el.className = `record ${valid ? 'valid' : 'invalid'}`;
-                        el.querySelector('.status').className = `status ${valid ? 'valid' : 'invalid'}`;
-                        el.querySelector('.status').textContent = valid ? '✓ VALID' : '✗ INVALID';
-                    }, 100);
+                    const result = await verifyRrset({
+                        rrsig,
+                        dnskey: signingKey.parsed,
+                        records: aRecords,
+                        ownerName: domain,
+                        rrtype: 1,
+                    });
+                    showResult('a-rrsig', result);
                 } catch (e) {
                     console.error('A record validation error:', e);
+                    showResult('a-rrsig', { valid: false, detail: e.message });
                 }
-            }
+            });
         }
         html += `</div>`;
 
-        // === DNSKEY section ===
         html += `<div class="record-section"><h3>DNSKEY Records</h3>`;
 
         for (const key of dnskeys) {
@@ -391,49 +219,49 @@ async function validate() {
                 <strong>DNSKEY (${typeLabel})</strong>
                 <div class="details">
                     Flags: ${key.parsed.flags} |
-                    Algorithm: ${key.parsed.algorithm} |
+                    Algorithm: ${algorithmText(key.parsed.algorithm)} |
                     Key Tag: ${key.parsed.keyTag}
                 </div>
                 <pre style="color:#888;font-size:11px;margin-top:5px">Public Key: ${bytesToHex(key.parsed.publicKey)}</pre>
             </div>`;
         }
 
-        // Validate DNSKEY RRSIG
         const dnskeyRRSIG = keyData.Answer.find(r => r.type === 46);
         if (dnskeyRRSIG) {
             const rrsig = parseRRSIG(dnskeyRRSIG.rdata);
             html += `<div class="record pending" id="dnskey-rrsig">
                 <strong>RRSIG (DNSKEY)</strong> <span class="status pending">Validating...</span>
                 <div class="details">
-                    Algorithm: ${rrsig.algorithm} |
+                    Algorithm: ${algorithmText(rrsig.algorithm)} |
                     Key Tag: ${rrsig.keyTag} |
                     Signer: ${rrsig.signerName}
                 </div>
             </div>`;
 
             const signingKey = dnskeys.find(k => k.parsed.keyTag === rrsig.keyTag);
-
-            if (signingKey) {
+            const dnskeyRecords = keyData.Answer.filter(r => r.type === 48);
+            jobs.push(async () => {
+                if (!signingKey) {
+                    showResult('dnskey-rrsig', { valid: false, detail: 'No DNSKEY matches this RRSIG key tag' });
+                    return;
+                }
                 try {
-                    const pubKey = await importECDSAKey(signingKey.parsed.publicKey);
-                    const dnskeyRecords = keyData.Answer.filter(r => r.type === 48);
-                    const signedData = buildSignedData(rrsig, dnskeyRecords, domain, 48);
-                    const valid = await verifySignature(pubKey, rrsig.signature, signedData);
-
-                    setTimeout(() => {
-                        const el = document.getElementById('dnskey-rrsig');
-                        el.className = `record ${valid ? 'valid' : 'invalid'}`;
-                        el.querySelector('.status').className = `status ${valid ? 'valid' : 'invalid'}`;
-                        el.querySelector('.status').textContent = valid ? '✓ VALID' : '✗ INVALID';
-                    }, 200);
+                    const result = await verifyRrset({
+                        rrsig,
+                        dnskey: signingKey.parsed,
+                        records: dnskeyRecords,
+                        ownerName: domain,
+                        rrtype: 48,
+                    });
+                    showResult('dnskey-rrsig', result);
                 } catch (e) {
                     console.error('DNSKEY validation error:', e);
+                    showResult('dnskey-rrsig', { valid: false, detail: e.message });
                 }
-            }
+            });
         }
         html += `</div>`;
 
-        // Raw data section
         html += `<div class="record-section">
             <h3>Raw API Responses</h3>
             <details>
@@ -447,6 +275,7 @@ async function validate() {
         </div>`;
 
         results.innerHTML = html;
+        for (const job of jobs) await job();
 
     } catch (error) {
         results.innerHTML = `<div class="record invalid">Error: ${error.message}</div>`;
@@ -454,7 +283,7 @@ async function validate() {
     }
 }
 
-// Validate on load
+window.validate = validate;
 validate();
     </script>
 </body>
